@@ -1,8 +1,10 @@
 import asyncio
 import base64
+import math
 import os
 import re
 import xml.etree.ElementTree as ET
+from functools import lru_cache
 from typing import Dict, List, Tuple
 
 import cairosvg
@@ -31,6 +33,14 @@ PHOTO_JPEG_QUALITY = 95
 DEFAULT_FRAME_MS = 100
 # Inches per unit for SVG lengths; unitless and px lengths are CSS pixels (96 per inch)
 UNIT_INCHES = {"in": 1, "cm": 1 / 2.54, "mm": 1 / 25.4, "pt": 1 / 72, "pc": 1 / 6, "px": 1 / 96, "": 1 / 96}
+# "cairo" rasterizes the template with the photos embedded; "composite" warps the photos onto cached
+# renders of the template (see _layers), which is much faster once a template has been rendered
+RENDER_ENGINES = ("cairo", "composite")
+# How the composite engine resamples photos into their slots, as (supersampling, interpolation) (see _warp).
+# Measured against a 4x supersampled cairo render, stills (much larger than their slot) are most faithful
+# warped with Lanczos at 2x, while GIF clips (about slot size) are most faithful as before, with bilinear at 1x.
+PHOTO_WARP = (2, cv2.INTER_LANCZOS4)
+CLIP_WARP = (1, cv2.INTER_LINEAR)
 
 def _read_photo(path: str) -> np.ndarray:
     """
@@ -125,19 +135,27 @@ def _rasterize(root: ET.Element, width: int, height: int) -> np.ndarray:
         img = (img[:, :, :3].astype(np.float32) * alpha + 255 * (1 - alpha)).astype(np.uint8)
     return img
 
-def render_template(svg_path: str, slots: Dict[str, str], out_path: str, dpi: int = 300, quality: int = 95):
+def render_template(svg_path: str, slots: Dict[str, str], out_path: str, dpi: int = 300, quality: int = 95,
+                    engine: str = "cairo"):
     """
     Puts each photo into the template's <image> placeholder of the same id (slots maps id -> photo path),
     cropped to fill like the frontend preview, and writes the result as a JPEG printed at dpi.
-    Raises ValueError if a placeholder is missing from the template.
+    engine is one of RENDER_ENGINES. Raises ValueError if a placeholder is missing from the template.
     """
+    if engine not in RENDER_ENGINES:
+        raise ValueError(f"Invalid render engine '{engine}'. Expected one of: {', '.join(RENDER_ENGINES)}")
     root = ET.parse(svg_path).getroot()
-    for slot_id, el in _slot_elements(root, slots, svg_path).items():
-        photo_path = slots[slot_id]
-        _set_slot(el, _jpeg_data_uri(_read_photo(photo_path), os.path.basename(photo_path)))
-
     width, height = _print_size(root, dpi)
-    jpeg = _encode_jpeg(_rasterize(root, width, height), os.path.basename(out_path), quality)
+    if engine == "composite":
+        photos = {slot_id: _read_photo(path) for slot_id, path in slots.items()}
+        img = _composite(svg_path, photos, width, height)
+    else:
+        for slot_id, el in _slot_elements(root, slots, svg_path).items():
+            photo_path = slots[slot_id]
+            _set_slot(el, _jpeg_data_uri(_read_photo(photo_path), os.path.basename(photo_path)))
+        img = _rasterize(root, width, height)
+
+    jpeg = _encode_jpeg(img, os.path.basename(out_path), quality)
     # Written under a temporary name and swapped in, so a crash never leaves a partial print behind
     tmp_path = f"{out_path}.part"
     with open(tmp_path, "wb") as f:
@@ -206,48 +224,157 @@ def _slot_placement(slots_root: ET.Element, elements: Dict[str, ET.Element], slo
         rows.append(np.linalg.lstsq(points, target, rcond=None)[0])
     return np.array(rows, np.float32), coverage
 
-def _render_frames(svg_path: str, slots: Dict[str, str], width: int) -> Tuple[List[bytes], float]:
-    """
-    Renders the template once per frame of its clips, width pixels wide, as JPEGs.
-    Returns the frames and their frame rate (the longest clip's).
-
-    Rasterizing the template (with its embedded artwork) is slow, so it is done only twice: with the
-    slots filled black, then white. Their difference is how much of the photo shows through each pixel,
-    so each frame is black + difference * photo, with every clip frame warped into its slot's position.
-    """
+def _template_slots(svg_path: str, slot_ids) -> Tuple[ET.Element, Dict[str, ET.Element]]:
     root = ET.parse(svg_path).getroot()
-    elements = _slot_elements(root, slots, svg_path)
-    clips = {slot_id: _read_clip(path) for slot_id, path in slots.items()}
-    # Shorter clips and still photos loop alongside the longest clip
-    frame_count, duration = max(((len(frames), ms) for frames, ms in clips.values()), default=(1, DEFAULT_FRAME_MS))
+    return root, _slot_elements(root, slot_ids, svg_path)
 
-    print_w, print_h = _print_size(root, 96)
-    height = round(width * print_h / print_w)
+@lru_cache(maxsize=16)
+def _layers(svg_path: str, mtime: float, slot_ids: Tuple[str, ...], width: int, height: int) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Rasterizing the template (with its embedded artwork) is slow, so it is done only twice: with the
+    slots filled black, then white. Returns the black render and their difference, which is how much
+    of the photo shows through each pixel (0-255); a render is then black + difference / 255 * photo.
+    Kept as uint8 to keep the cache small. mtime is only there so an edited template isn't served from the cache.
+    """
+    root, elements = _template_slots(svg_path, slot_ids)
     layers = []
     for value in (0, 255):
         for el in elements.values():
             _set_slot(el, _png_data_uri(np.full((1, 1, 3), value, np.uint8)))
-        layers.append(_rasterize(root, width, height).astype(np.float32))
-    black, show_through = layers[0], (layers[1] - layers[0]) / 255
+        layers.append(_rasterize(root, width, height))
+    return layers[0], cv2.subtract(layers[1], layers[0])
 
+@lru_cache(maxsize=16)
+def _placements(svg_path: str, mtime: float, slot_ids: Tuple[str, ...], photo_sizes: Tuple[Tuple[int, int], ...],
+                width: int, height: int) -> List[Tuple[np.ndarray, Tuple[int, int, int, int], np.ndarray]]:
+    """
+    Where a photo of each size lands in its slot (see _slot_placement), one entry per slot id:
+    the output -> photo pixel matrix, the (x0, y0, x1, y1) output box the slot covers, and the weight
+    (h, w, 1) of its photo in each pixel of that box. Photos of a given camera are always the same size,
+    so this is measured once per template.
+    """
+    root, elements = _template_slots(svg_path, slot_ids)
     slots_root = _slots_only(root, elements)
-    placements = {
-        slot_id: _slot_placement(slots_root, elements, slot_id, frames[0].shape[1::-1], width, height)
-        for slot_id, (frames, _) in clips.items()
-    }
-    # Where slots overlap (only at anti-aliased edges, normally), each pixel takes the most covering slot
-    owner = np.argmax(np.stack([coverage for _, coverage in placements.values()]), axis=0)
+    placements = [_slot_placement(slots_root, elements, slot_id, size, width, height)
+                  for slot_id, size in zip(slot_ids, photo_sizes)]
+
+    # Overlapping slots stack in document order, each covering the ones before it by its coverage.
+    # Weights are normalized by the total coverage, which show_through already applies.
+    order = {el: i for i, el in enumerate(root.iter())}
+    weights = [None] * len(slot_ids)
+    total = np.zeros((height, width), np.float32)
+    for n in sorted(range(len(slot_ids)), key=lambda n: order[elements[slot_ids[n]]]):
+        coverage = placements[n][1].astype(np.float32)
+        for m in range(len(slot_ids)):
+            if weights[m] is not None:
+                weights[m] *= 1 - coverage
+        weights[n] = coverage
+        total = total * (1 - coverage) + coverage
+    covered = total > 0
+
+    result = []
+    for (matrix, _), weight in zip(placements, weights):
+        weight = np.where(covered, weight / np.where(covered, total, 1), 0).astype(np.float32)
+        ys, xs = np.nonzero(weight)
+        if len(xs) == 0:
+            box = (0, 0, 1, 1)
+        else:
+            box = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+        x0, y0, x1, y1 = box
+        result.append((matrix, box, weight[y0:y1, x0:x1, None]))
+    return result
+
+def _warp(img: np.ndarray, matrix: np.ndarray, box: Tuple[int, int, int, int], resampling: Tuple[int, int]) -> np.ndarray:
+    """
+    Warps img into the (x0, y0, x1, y1) box of the output, matrix mapping output to img pixels.
+    resampling is (k, interpolation): the warp is done at k times the output resolution with that
+    interpolation, then area averaged down. A photo larger than that is first shrunk by area averaging,
+    as the warp's interpolation alone would alias.
+    """
+    x0, y0, x1, y1 = box
+    k, interpolation = resampling
+    matrix = matrix.astype(np.float64)
+    # Pixel (X, Y) of the k x box sits at output pixel ((X + 0.5) / k - 0.5 + x0, (Y + 0.5) / k - 0.5 + y0)
+    matrix[:, 2] += matrix[:, :2] @ (x0 + 0.5 / k - 0.5, y0 + 0.5 / k - 0.5)
+    matrix[:, :2] /= k
+    scale = math.sqrt(abs(np.linalg.det(matrix[:, :2])))  # photo pixels per supersampled pixel
+    if scale > 1:
+        h, w = img.shape[:2]
+        size = (max(1, round(w / scale)), max(1, round(h / scale)))
+        sx, sy = size[0] / w, size[1] / h
+        img = cv2.resize(img, size, interpolation=cv2.INTER_AREA)
+        # The same mapping into the shrunk photo, whose pixel centers sit at (x + 0.5) * sx - 0.5
+        matrix[0] *= sx
+        matrix[1] *= sy
+        matrix[:, 2] += (0.5 * sx - 0.5, 0.5 * sy - 0.5)
+    warped = cv2.warpAffine(img, matrix, ((x1 - x0) * k, (y1 - y0) * k),
+                            flags=interpolation | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+    return cv2.resize(warped, (x1 - x0, y1 - y0), interpolation=cv2.INTER_AREA) if k > 1 else warped
+
+def _compositor(svg_path: str, slot_ids: Tuple[str, ...], photo_sizes: Tuple[Tuple[int, int], ...], width: int, height: int,
+                resampling: Tuple[int, int]):
+    """
+    Returns compose(images), which renders the template with images (one BGR image per slot id, in order),
+    resampled as given (see _warp).
+    """
+    mtime = os.path.getmtime(svg_path)
+    black, show_through = _layers(svg_path, mtime, slot_ids, width, height)
+    black, show_through = black.astype(np.float32), show_through.astype(np.float32) / 255
+    placements = _placements(svg_path, mtime, slot_ids, photo_sizes, width, height)
+
+    def compose(images: List[np.ndarray]) -> np.ndarray:
+        photo = np.zeros_like(black)
+        for img, (matrix, box, weight) in zip(images, placements):
+            x0, y0, x1, y1 = box
+            photo[y0:y1, x0:x1] += weight * _warp(img, matrix, box, resampling)
+        return np.rint(np.clip(black + show_through * photo, 0, 255)).astype(np.uint8)
+    return compose
+
+def _composite(svg_path: str, photos: Dict[str, np.ndarray], width: int, height: int) -> np.ndarray:
+    """
+    Renders the template with photos (slot id -> BGR image) like _rasterize would, from cached layers.
+    """
+    slot_ids = tuple(photos)
+    sizes = tuple(img.shape[1::-1] for img in photos.values())
+    return _compositor(svg_path, slot_ids, sizes, width, height, PHOTO_WARP)(list(photos.values()))
+
+def _animated_height(root: ET.Element, width: int) -> int:
+    print_w, print_h = _print_size(root, 96)
+    return round(width * print_h / print_w)
+
+def prepare_template(svg_path: str, slot_ids: List[str], animated: bool, size: int,
+                     photo_size: Tuple[int, int] | None = None):
+    """
+    Builds the composite engine's cached renders of a template ahead of its first use, so that one is fast
+    too. size is the dpi of a still template or the width of an animated one. photo_size, when known,
+    also measures the slots for photos (or clips) of that (width, height).
+    """
+    root = ET.parse(svg_path).getroot()
+    width, height = (size, _animated_height(root, size)) if animated else _print_size(root, size)
+    mtime = os.path.getmtime(svg_path)
+    slot_ids = tuple(slot_ids)
+    _layers(svg_path, mtime, slot_ids, width, height)
+    if photo_size:
+        _placements(svg_path, mtime, slot_ids, (tuple(photo_size),) * len(slot_ids), width, height)
+
+def _render_frames(svg_path: str, slots: Dict[str, str], width: int) -> Tuple[List[bytes], float]:
+    """
+    Renders the template once per frame of its clips, width pixels wide, as JPEGs.
+    Returns the frames and their frame rate (the longest clip's).
+    """
+    root = ET.parse(svg_path).getroot()
+    clips = {slot_id: _read_clip(path) for slot_id, path in slots.items()}
+    # Shorter clips and still photos loop alongside the longest clip
+    frame_count, duration = max(((len(frames), ms) for frames, ms in clips.values()), default=(1, DEFAULT_FRAME_MS))
+
+    height = _animated_height(root, width)
+    compose = _compositor(svg_path, tuple(clips), tuple(frames[0].shape[1::-1] for frames, _ in clips.values()),
+                          width, height, CLIP_WARP)
 
     name = os.path.basename(svg_path)
     rendered = []
     for i in range(frame_count):
-        photo = np.zeros_like(black)
-        for n, (slot_id, (frames, _)) in enumerate(clips.items()):
-            matrix, _ = placements[slot_id]
-            warped = cv2.warpAffine(frames[i % len(frames)], matrix, (width, height),
-                                    flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
-            photo[owner == n] = warped[owner == n]
-        frame = np.clip(black + show_through * photo, 0, 255).astype(np.uint8)
+        frame = compose([frames[i % len(frames)] for frames, _ in clips.values()])
         rendered.append(_encode_jpeg(frame, name))
     return rendered, 1000 / duration
 
@@ -257,11 +384,5 @@ async def render_animated_template(svg_path: str, slots: Dict[str, str], out_pat
     width pixels wide. Raises ValueError if a placeholder is missing from the template.
     """
     frames, fps = await asyncio.to_thread(_render_frames, svg_path, slots, width)
-    # Keeps a .gif extension so ffmpeg picks the GIF muxer; swapped in once complete
-    tmp_path = f"{out_path}.part.gif"
-    try:
-        await clip_encoder.encode_gif(frames, fps, width, tmp_path)
-        os.replace(tmp_path, out_path)
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+    # Written under a temporary name and swapped in once complete
+    await clip_encoder.encode_gif(frames, fps, width, out_path)

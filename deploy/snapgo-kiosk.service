@@ -1,0 +1,17 @@
+# Full-screen Chrome on the booth display. Install as a user unit; see README.md.
+[Unit]
+Description=SnapGo kiosk browser
+After=graphical-session.target snapgo-frontend.service snapgo-backend.service
+Wants=snapgo-frontend.service snapgo-backend.service
+PartOf=graphical-session.target
+
+[Service]
+WorkingDirectory=%h/Projects/Booth/booth-app
+# Wait for the app to be served before opening it
+ExecStartPre=/bin/sh -c 'until curl -sf http://localhost:3000 >/dev/null; do sleep 1; done'
+ExecStart=/usr/bin/env npm run kiosk
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

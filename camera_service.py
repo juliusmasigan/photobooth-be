@@ -3,6 +3,7 @@ import collections
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
 from typing import Optional, Union
 import cv2
@@ -15,6 +16,9 @@ CAMERA_TYPES = ("dslr", "webcam")
 # Number of frames to discard after opening a device, so auto-exposure/white balance can settle
 WARMUP_FRAMES = 5
 
+# gphoto2 captures are tried this many times before a photo fails
+DSLR_CAPTURE_ATTEMPTS = 2
+
 # Live view is kept at HD to stay light; webcam photos are taken at 4K
 LIVE_VIEW_RESOLUTION = (1920, 1080)
 PHOTO_RESOLUTION = (3840, 2160)
@@ -23,8 +27,20 @@ CLIP_KINDS = ("gif", "boomerang")
 # Extra time allowed on top of a clip's length for the device to deliver its frames
 CLIP_FRAME_TIMEOUT = 10
 
+# While viewers are connected, a live view device that fails (e.g. unplugged) is reopened with this backoff
+REOPEN_BACKOFF_MIN = 0.5
+REOPEN_BACKOFF_MAX = 5.0
+
 class CameraError(Exception):
     pass
+
+def _part_path(path: str) -> str:
+    """
+    Temporary name for a file being written: "<stem>.part<ext>", keeping the extension that
+    encoders pick their format by. Listings skip it, and it is renamed into place once complete.
+    """
+    stem, ext = os.path.splitext(path)
+    return f"{stem}.part{ext}"
 
 def _timestamped_name(file_prefix: str) -> str:
     """
@@ -102,16 +118,27 @@ class CameraService:
         self._frame_cond = asyncio.Condition()
         self._subscribers = 0
         self._producer_task: Optional[asyncio.Task] = None
-        # Why the last producer stopped: "idle" (no viewers left) or "read_failed"
-        self._producer_exit: Optional[str] = None
+        # Device reads and frame encoding get their own thread, so other blocking work can't delay frames
+        self._live_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="live-view")
+        # "stopped" (no viewers), "starting", "running" or "reconnecting" (device failed, being reopened)
+        self._live_view_state = "stopped"
         # Set while a GIF/boomerang is recording; other captures are refused meanwhile
         self._recording = False
+        # Set while gphoto2 is taking a DSLR photo
+        self._dslr_capturing = False
         # Rolling (timestamp, jpeg) window of the last motion_clip_ms of live view
         self._motion_buffer: collections.deque[tuple[float, bytes]] = collections.deque()
 
     @property
     def is_webcam(self) -> bool:
         return self._camera_type == "webcam"
+
+    @property
+    def busy(self) -> bool:
+        """
+        True while a DSLR photo or a clip is being taken, when other camera commands should wait.
+        """
+        return self._dslr_capturing or self._recording
 
     def _open_capture(self, resolution: tuple, fps: Optional[int] = None) -> cv2.VideoCapture:
         """
@@ -204,6 +231,7 @@ class CameraService:
         except asyncio.TimeoutError:
             if process:
                 process.kill()
+                await process.wait()
             raise CameraError(f"Command {' '.join(cmd)} timed out after {timeout} seconds")
         except Exception as e:
             raise CameraError(f"Error executing gphoto2: {str(e)}")
@@ -272,87 +300,137 @@ class CameraService:
         # We use a timestamp-based filename format to avoid conflicts
         filename = f"{_timestamped_name(file_prefix)}.jpg"
         filepath = os.path.join(output_dir, filename)
-        
-        # --capture-image-and-download takes the picture and pulls it from the camera RAM/SD
-        # --force-overwrite avoids interactive prompts if the file exists
-        # --filename dictates where to save it
-        
+        # Downloaded (and filtered) under a temporary name, so a listing never shows a partial photo
+        part_path = _part_path(filepath)
+
         if event_callback:
             await event_callback({"type": "camera_action", "action": "capturing_image"})
-            
-        return_code, stdout, stderr = await self._run_command(
-            "--capture-image-and-download",
-            "--force-overwrite",
-            "--filename", filepath,
-            timeout=15 # Capturing can take a few seconds
-        )
-        
-        if return_code != 0:
+
+        # A camera that just woke up, or that gvfs grabbed again, often fails once; retry before giving up
+        self._dslr_capturing = True
+        try:
+            for attempt in range(DSLR_CAPTURE_ATTEMPTS):
+                try:
+                    error = await self._capture_to_file(part_path)
+                except CameraError as e:
+                    error = str(e)
+                if error is None:
+                    break
+                print(f"Warning: DSLR capture attempt {attempt + 1} failed: {error}")
+                self._kill_gvfs_processes()
+        finally:
+            self._dslr_capturing = False
+        if error is not None:
+            if os.path.exists(part_path):
+                os.remove(part_path)
             if event_callback:
                 await event_callback({"type": "camera_action", "action": "capture_failed"})
-            raise CameraError(f"Failed to capture photo: {stderr or stdout}")
-            
-        # Verify the file was actually created
-        if not os.path.exists(filepath):
-            if event_callback:
-                await event_callback({"type": "camera_action", "action": "capture_failed"})
-            raise CameraError("Photo capture command succeeded, but file was not saved.")
+            raise CameraError(f"Failed to capture photo: {error}")
 
         if self._filters and self._filters.is_active:
-            await asyncio.to_thread(self._filter_photo_file, filepath)
+            await asyncio.to_thread(self._filter_photo_file, part_path)
+        os.replace(part_path, filepath)
 
         if event_callback:
             await event_callback({"type": "camera_action", "action": "capture_completed", "filename": filename})
             
         return filename
 
+    async def _run_live(self, fn, *args):
+        return await asyncio.get_running_loop().run_in_executor(self._live_executor, fn, *args)
+
+    def live_view_status(self) -> dict:
+        """
+        State of the live view ("stopped", "starting", "running" or "reconnecting"), its viewer count,
+        and the seconds since its last frame (None before the first).
+        """
+        age = time.monotonic() - self._latest_ts if self._latest_ts else None
+        return {"state": self._live_view_state, "viewers": self._subscribers, "frame_age": age}
+
+    async def _capture_to_file(self, filepath: str) -> Optional[str]:
+        """
+        Takes a DSLR photo into filepath. Returns None on success, or the error.
+        """
+        # --capture-image-and-download takes the picture and pulls it from the camera RAM/SD
+        # --force-overwrite avoids interactive prompts if the file exists
+        # --filename dictates where to save it
+        return_code, stdout, stderr = await self._run_command(
+            "--capture-image-and-download",
+            "--force-overwrite",
+            "--filename", filepath,
+            timeout=15 # Capturing can take a few seconds
+        )
+        if return_code != 0:
+            return stderr or stdout or f"gphoto2 exited with code {return_code}"
+        # Verify the file was actually created
+        if not os.path.exists(filepath):
+            return "Photo capture command succeeded, but file was not saved."
+        return None
+
     async def _produce_frames(self):
         """
         Reads frames from the capture device and publishes them to all live view
-        subscribers. Runs while at least one subscriber is connected.
+        subscribers. Runs while at least one subscriber is connected. If the device can't be
+        opened or stops delivering frames (e.g. unplugged), it is reopened with backoff while
+        subscribers keep waiting, so their streams resume by themselves.
         """
-        # Open the capture device
-        # We run this in a thread to not block the event loop
-        cap = await asyncio.to_thread(self._open_capture, LIVE_VIEW_RESOLUTION, self._live_view_fps)
-
-        if not cap.isOpened():
-            await asyncio.to_thread(cap.release)
-            raise CameraError(f"Cannot open capture device {self._video_device}")
-
-        self._stream_cap = cap
-        self._producer_exit = "idle"
+        backoff = REOPEN_BACKOFF_MIN
+        self._live_view_state = "starting"
         try:
             while self._subscribers > 0:
-                # Read frame without blocking the event loop. The lock lets a webcam
-                # capture take over the device between frames.
+                # The lock keeps a webcam capture that opens the device itself from racing this open
                 async with self._capture_lock:
-                    success, frame = await asyncio.to_thread(cap.read)
-                read_ts = time.monotonic()
-                if not success:
-                    self._producer_exit = "read_failed"
-                    break
+                    cap = await self._run_live(self._open_capture, LIVE_VIEW_RESOLUTION, self._live_view_fps)
+                if not cap.isOpened():
+                    await self._run_live(cap.release)
+                    if self._live_view_state != "reconnecting":
+                        print(f"Warning: cannot open capture device {self._video_device}; retrying")
+                    self._live_view_state = "reconnecting"
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, REOPEN_BACKOFF_MAX)
+                    continue
 
-                # Keep the raw frame so captures can apply the filter themselves
-                self._latest_frame = frame.copy()
+                self._stream_cap = cap
+                try:
+                    while self._subscribers > 0:
+                        # The lock lets a webcam capture take over the device between frames
+                        async with self._capture_lock:
+                            success, frame = await self._run_live(cap.read)
+                        read_ts = time.monotonic()
+                        if not success:
+                            print(f"Warning: capture device {self._video_device} stopped delivering frames; reopening")
+                            self._live_view_state = "reconnecting"
+                            break
+                        self._live_view_state = "running"
+                        backoff = REOPEN_BACKOFF_MIN
 
-                # Filter and encode the frame once, shared by every subscriber
-                ret, buffer = await asyncio.to_thread(self._render_live_frame, frame)
-                if ret:
-                    async with self._frame_cond:
-                        self._latest_jpeg = buffer.tobytes()
-                        self._latest_ts = read_ts
-                        self._frame_seq += 1
-                        self._frame_cond.notify_all()
-                    self._buffer_motion_frame(read_ts, self._latest_jpeg)
+                        # cap.read() returns a new array each time, so captures can keep it unfiltered as is
+                        self._latest_frame = frame
 
-                # Yield to the event loop; cap.read() already paces the loop to the device frame rate
-                await asyncio.sleep(0)
+                        # Filter and encode the frame once, shared by every subscriber
+                        ret, buffer = await self._run_live(self._render_live_frame, frame)
+                        if ret:
+                            async with self._frame_cond:
+                                self._latest_jpeg = buffer.tobytes()
+                                self._latest_ts = read_ts
+                                self._frame_seq += 1
+                                self._frame_cond.notify_all()
+                            self._buffer_motion_frame(read_ts, self._latest_jpeg)
+
+                        # Yield to the event loop; cap.read() already paces the loop to the device frame rate
+                        await asyncio.sleep(0)
+                finally:
+                    # Never hand out frames from before a failure
+                    self._latest_frame = None
+                    self._latest_jpeg = None
+                    self._motion_buffer.clear()
+                    self._stream_cap = None
+                    await self._run_live(cap.release)
+                if self._live_view_state == "reconnecting":
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, REOPEN_BACKOFF_MAX)
         finally:
-            self._latest_frame = None
-            self._latest_jpeg = None
-            self._motion_buffer.clear()
-            self._stream_cap = None
-            await asyncio.to_thread(cap.release)
+            self._live_view_state = "stopped"
 
     def _buffer_motion_frame(self, ts: float, jpeg: bytes):
         if self._motion_clip_ms <= 0:
@@ -363,8 +441,9 @@ class CameraService:
             self._motion_buffer.popleft()
 
     def _render_live_frame(self, frame):
-        if self._filters:
-            frame = self._filters.apply_video(frame)
+        # Filters may draw on the frame in place, so they get a copy; captures use the original
+        if self._filters and self._filters.is_active:
+            frame = self._filters.apply_video(frame.copy())
         return cv2.imencode('.jpg', frame)
 
     def _save_photo(self, filepath: str, frame) -> bool:
@@ -373,7 +452,12 @@ class CameraService:
         """
         if self._filters:
             frame = self._filters.apply_image(frame)
-        return cv2.imwrite(filepath, frame)
+        # Written under a temporary name and swapped in, so a listing never shows a partial photo
+        part_path = _part_path(filepath)
+        if not cv2.imwrite(part_path, frame):
+            return False
+        os.replace(part_path, filepath)
+        return True
 
     def _filter_photo_file(self, filepath: str):
         """
@@ -408,11 +492,18 @@ class CameraService:
             except (asyncio.CancelledError, CameraError):
                 pass
 
+    async def close(self):
+        """
+        Stops the live view and releases the device; the service can't be used afterwards.
+        """
+        await self.stop_live_view()
+        self._live_executor.shutdown(wait=False)
+
     async def _subscribe_frames(self):
         """
         Yields (timestamp, jpeg_bytes) for every new filtered live view frame. The device is
         opened once for all subscribers and released when the last one leaves. Returns when
-        the producer stops for good (device read failure or shutdown).
+        the producer stops for good (shutdown); while the device is being reopened, it just waits.
         """
         self._subscribers += 1
         try:
@@ -432,7 +523,7 @@ class CameraService:
                 elif task.done():
                     if not task.cancelled() and task.exception() is not None:
                         raise task.exception()
-                    if task.cancelled() or self._producer_exit == "read_failed":
+                    if task.cancelled():
                         return
                     # The producer stopped for lack of viewers just as we joined; restart it
                     self._ensure_producer()
@@ -656,6 +747,7 @@ class CameraService:
                     cap.release()
                 if not success:
                     raise CameraError("Failed to read frame from capture device.")
-                self._save_photo(filepath, frame)
+                if not self._save_photo(filepath, frame):
+                    raise CameraError("Failed to save frame from capture device.")
             await asyncio.to_thread(_grab_frame)
             return filename

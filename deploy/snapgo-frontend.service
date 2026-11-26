@@ -1,0 +1,14 @@
+# Serves the production build of booth-app (npm run build). Install as a user unit; see README.md.
+[Unit]
+Description=SnapGo booth app
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/Projects/Booth/booth-app
+# -s serves index.html for client-side routes such as /remote/<id>
+ExecStart=/usr/bin/env serve -s build -l 3000
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

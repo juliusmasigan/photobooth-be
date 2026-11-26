@@ -1,0 +1,21 @@
+# Camera backend (FastAPI). Install as a user unit; see README.md.
+[Unit]
+Description=SnapGo camera backend
+After=network-online.target cups.service
+Wants=network-online.target
+
+[Service]
+# READY=1 and watchdog pings come from main.py (sd_notify)
+Type=notify
+# main.py loads .env from here
+WorkingDirectory=%h/Projects/Booth/camera-controller
+# Must stay a single worker: the camera and the active filter belong to one process
+ExecStart=%h/.pyenv/versions/Booth/bin/python -m uvicorn main:app --host 0.0.0.0 --port 8000 --workers 1
+Restart=always
+RestartSec=2
+# Restarted when the event loop or a live view device read hangs (main.py stops pinging)
+WatchdogSec=30
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target
