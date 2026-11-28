@@ -310,11 +310,14 @@ class FilterEngine:
     apply_video() is for consecutive live view frames (single producer thread);
     apply_image() is for still photos and may be called from any thread.
     """
-    def __init__(self, default_filter: Optional[str] = None, manifest_path: Optional[str] = None):
+    def __init__(self, default_filter: Optional[str] = None, manifest_path: Optional[str] = None,
+                 enabled: Optional[List[str]] = None):
         filters = _builtin_filters()
         # Stickers come right after "none" so they lead the list in the booth UI
         filters[1:1] = _load_stickers(manifest_path or os.path.join(ASSETS_DIR, "filters.json"))
         self._filters = {f.id: f for f in filters}
+        if enabled:
+            self._filters = self._only_enabled(enabled)
         self._active = "none"
         if default_filter:
             try:
@@ -327,6 +330,20 @@ class FilterEngine:
         self._image_tracker: Optional[FaceTracker] = None
         self._image_lock = threading.Lock()
         self._failed: set = set()
+
+    def _only_enabled(self, enabled: List[str]) -> dict:
+        """
+        Keeps only the enabled filter ids, in the order given; "none" is always kept, first,
+        so the booth can always turn filters off. Unknown ids are skipped with a warning.
+        """
+        kept = {"none": self._filters["none"]}
+        for filter_id in enabled:
+            if filter_id in self._filters:
+                kept[filter_id] = self._filters[filter_id]
+            else:
+                print(f"Warning: ENABLED_FILTERS has unknown filter '{filter_id}'; "
+                      f"available: {', '.join(self._filters)}")
+        return kept
 
     @property
     def active(self) -> str:

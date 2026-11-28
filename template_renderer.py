@@ -28,7 +28,7 @@ for _prefix, _uri in (
 
 # Photos are downscaled to this long edge before embedding; plenty for a slot on a 300 DPI print
 MAX_PHOTO_EDGE = 3000
-PHOTO_JPEG_QUALITY = 95
+PHOTO_JPEG_QUALITY = 80
 # Frame duration assumed for a GIF that doesn't state one
 DEFAULT_FRAME_MS = 100
 # Inches per unit for SVG lengths; unitless and px lengths are CSS pixels (96 per inch)

@@ -14,9 +14,9 @@ from mediapipe.tasks.python import BaseOptions, vision
 MODEL_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task"
 MODEL_PATH = os.getenv("FACE_MODEL_PATH", os.path.join("models", "face_landmarker.task"))
 
-# Frames are downscaled to this width before detection; landmarks are normalized so they
-# map back onto the full-resolution frame (1080p live view or 4K photo alike)
-DETECT_WIDTH = 640
+# Frames are downscaled so their long side is this size before detection (landscape or portrait
+# alike); landmarks are normalized so they map back onto the full-resolution frame
+DETECT_SIZE = 640
 
 # Weight of the newest landmarks when smoothing streamed frames (lower = steadier but laggier)
 SMOOTHING = 0.6
@@ -145,8 +145,9 @@ class FaceTracker:
     def detect(self, frame: np.ndarray) -> List[Face]:
         height, width = frame.shape[:2]
         small = frame
-        if width > DETECT_WIDTH:
-            small = cv2.resize(frame, (DETECT_WIDTH, round(height * DETECT_WIDTH / width)), interpolation=cv2.INTER_AREA)
+        factor = DETECT_SIZE / max(width, height)
+        if factor < 1:
+            small = cv2.resize(frame, (round(width * factor), round(height * factor)), interpolation=cv2.INTER_AREA)
         rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
         image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
         scale = np.array([width, height], dtype=np.float32)

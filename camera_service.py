@@ -31,6 +31,9 @@ CLIP_FRAME_TIMEOUT = 10
 REOPEN_BACKOFF_MIN = 0.5
 REOPEN_BACKOFF_MAX = 5.0
 
+# Rotations (degrees clockwise) -> cv2.rotate code, for a camera mounted on its side
+ROTATIONS = {0: None, 90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
+
 class CameraError(Exception):
     pass
 
@@ -49,6 +52,18 @@ def _timestamped_name(file_prefix: str) -> str:
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     ms = int((time.time() % 1) * 1000)
     return f"{file_prefix}_{timestamp}_{ms:03d}"
+
+def _encode_scaled(frame, width: int):
+    """
+    Downscales frame to width (keeping its aspect ratio) and encodes it as JPEG. Blocking; run in a thread.
+    """
+    h, w = frame.shape[:2]
+    height = max(1, round(h * width / w))
+    resized = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
+    ok, buffer = cv2.imencode('.jpg', resized)
+    if not ok:
+        raise CameraError("Failed to encode scaled live view frame.")
+    return buffer.tobytes()
 
 def _parse_device(value) -> Union[int, str]:
     """
@@ -84,6 +99,8 @@ class CameraService:
         if camera_type not in CAMERA_TYPES:
             raise ValueError(f"Invalid camera type '{camera_type}'. Expected one of: {', '.join(CAMERA_TYPES)}")
         self._camera_type = camera_type
+        # Degrees clockwise frames are turned, set by the frontend (see set_rotation)
+        self._rotation = 0
         self._live_view_fps = live_view_fps
         # Active face/color filter, applied to the live view and baked into photos
         self._filters = filters
@@ -112,6 +129,11 @@ class CameraService:
 
         # A single producer task reads the device and fans encoded frames out to all viewers
         self._latest_jpeg: Optional[bytes] = None
+        # Filtered frame behind _latest_jpeg, kept so lower resolution streams can be encoded from it
+        self._latest_rendered = None
+        # Downscaled JPEGs of frame _scaled_seq, by width, shared by viewers asking for the same width
+        self._scaled_seq = -1
+        self._scaled_cache: dict[int, asyncio.Future] = {}
         # Monotonic time the latest frame was read, used to space out clip frames
         self._latest_ts = 0.0
         self._frame_seq = 0
@@ -126,6 +148,9 @@ class CameraService:
         self._recording = False
         # Set while gphoto2 is taking a DSLR photo
         self._dslr_capturing = False
+        # Number of photos being taken from the live view device (capture_from_stream). Clips check this
+        # rather than _capture_lock, which the live view producer also holds around every frame read
+        self._stream_captures = 0
         # Rolling (timestamp, jpeg) window of the last motion_clip_ms of live view
         self._motion_buffer: collections.deque[tuple[float, bytes]] = collections.deque()
 
@@ -154,6 +179,37 @@ class CameraService:
             cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         self._set_resolution(cap, resolution, fps)
         return cap
+
+    @property
+    def rotation(self) -> int:
+        return self._rotation
+
+    def set_rotation(self, degrees: int):
+        """
+        Turns every frame read from the device by degrees clockwise (0, 90, 180 or 270), for a
+        camera mounted on its side. Applied right after each read, so the live view, filters, webcam
+        photos and clips all see it upright; DSLR photos from gphoto2 are not affected.
+        Refused while a clip is recording, since its frames would mix orientations.
+        """
+        if degrees not in ROTATIONS:
+            raise ValueError(f"Invalid rotation {degrees}. Expected one of: {', '.join(map(str, ROTATIONS))}")
+        if degrees == self._rotation:
+            return
+        self._check_not_recording()
+        self._rotation = degrees
+        # A motion clip must not mix frames from before and after the change
+        self._motion_buffer.clear()
+
+    def _read(self, cap: cv2.VideoCapture):
+        """
+        cap.read(), with the frame rotated upright for a camera mounted on its side. Blocking; run in a thread.
+        """
+        success, frame = cap.read()
+        # Read once, so a change from the frontend mid-read can't apply half way
+        code = ROTATIONS[self._rotation]
+        if success and code is not None:
+            frame = cv2.rotate(frame, code)
+        return success, frame
 
     @staticmethod
     def _set_resolution(cap: cv2.VideoCapture, resolution: tuple, fps: Optional[int] = None):
@@ -395,7 +451,7 @@ class CameraService:
                     while self._subscribers > 0:
                         # The lock lets a webcam capture take over the device between frames
                         async with self._capture_lock:
-                            success, frame = await self._run_live(cap.read)
+                            success, frame = await self._run_live(self._read, cap)
                         read_ts = time.monotonic()
                         if not success:
                             print(f"Warning: capture device {self._video_device} stopped delivering frames; reopening")
@@ -408,10 +464,11 @@ class CameraService:
                         self._latest_frame = frame
 
                         # Filter and encode the frame once, shared by every subscriber
-                        ret, buffer = await self._run_live(self._render_live_frame, frame)
+                        rendered, ret, buffer = await self._run_live(self._render_live_frame, frame)
                         if ret:
                             async with self._frame_cond:
                                 self._latest_jpeg = buffer.tobytes()
+                                self._latest_rendered = rendered
                                 self._latest_ts = read_ts
                                 self._frame_seq += 1
                                 self._frame_cond.notify_all()
@@ -423,6 +480,8 @@ class CameraService:
                     # Never hand out frames from before a failure
                     self._latest_frame = None
                     self._latest_jpeg = None
+                    self._latest_rendered = None
+                    self._scaled_cache = {}
                     self._motion_buffer.clear()
                     self._stream_cap = None
                     await self._run_live(cap.release)
@@ -444,7 +503,8 @@ class CameraService:
         # Filters may draw on the frame in place, so they get a copy; captures use the original
         if self._filters and self._filters.is_active:
             frame = self._filters.apply_video(frame.copy())
-        return cv2.imencode('.jpg', frame)
+        ret, buffer = cv2.imencode('.jpg', frame)
+        return frame, ret, buffer
 
     def _save_photo(self, filepath: str, frame) -> bool:
         """
@@ -501,7 +561,7 @@ class CameraService:
 
     async def _subscribe_frames(self):
         """
-        Yields (timestamp, jpeg_bytes) for every new filtered live view frame. The device is
+        Yields (seq, timestamp, jpeg_bytes, rendered_frame) for every new filtered live view frame. The device is
         opened once for all subscribers and released when the last one leaves. Returns when
         the producer stops for good (shutdown); while the device is being reopened, it just waits.
         """
@@ -515,7 +575,10 @@ class CameraService:
                     await self._frame_cond.wait_for(
                         lambda: (self._frame_seq != last_seq and self._latest_jpeg is not None) or task.done()
                     )
-                    frame = (self._latest_ts, self._latest_jpeg) if self._frame_seq != last_seq else None
+                    frame = (
+                        (self._frame_seq, self._latest_ts, self._latest_jpeg, self._latest_rendered)
+                        if self._frame_seq != last_seq else None
+                    )
                     last_seq = self._frame_seq
 
                 if frame is not None:
@@ -530,14 +593,44 @@ class CameraService:
         finally:
             self._subscribers -= 1
 
-    async def stream_live_view(self):
+    async def _scaled_jpeg(self, seq: int, rendered, width: int) -> bytes:
+        """
+        JPEG of live view frame seq downscaled to width. Each width is encoded once per frame
+        and shared by every viewer asking for it.
+        """
+        if seq > self._scaled_seq:
+            self._scaled_seq = seq
+            self._scaled_cache = {}
+        elif seq < self._scaled_seq:
+            # A lagging viewer's frame; encode it on its own rather than evict the current frame's cache
+            return await asyncio.to_thread(_encode_scaled, rendered, width)
+        fut = self._scaled_cache.get(width)
+        if fut is None:
+            fut = asyncio.ensure_future(asyncio.to_thread(_encode_scaled, rendered, width))
+            self._scaled_cache[width] = fut
+        return await asyncio.shield(fut)
+
+    async def stream_live_view(self, fps: Optional[float] = None, width: Optional[int] = None):
         """
         Stream live view from a USB capture device (e.g., HDMI capture card)
         or USB webcam using OpenCV. Any number of clients can subscribe; the
         device is opened once and released when the last client disconnects.
+
+        fps caps this client's frame rate (frames are dropped, never repeated); width
+        downscales its frames, keeping the aspect ratio. Neither affects other viewers,
+        captures or clips. A width at or above the device's is streamed unscaled.
         """
+        interval = 1 / fps if fps else 0.0
+        next_due = None
         async with aclosing(self._subscribe_frames()) as frames:
-            async for _, frame_bytes in frames:
+            async for seq, ts, frame_bytes, rendered in frames:
+                if interval:
+                    # Frames are picked on a fixed grid so device jitter doesn't lower the rate
+                    if next_due is not None and ts < next_due:
+                        continue
+                    next_due = ts + interval if next_due is None or ts - next_due >= interval else next_due + interval
+                if width and rendered is not None and width < rendered.shape[1]:
+                    frame_bytes = await self._scaled_jpeg(seq, rendered, width)
                 yield (
                     b"--frame\r\n"
                     b"Content-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n\r\n"
@@ -559,7 +652,7 @@ class CameraService:
             raise ValueError(f"Invalid clip kind '{kind}'. Expected one of: {', '.join(CLIP_KINDS)}")
         # Fail fast rather than queue: a late clip would record the wrong moment
         self._check_not_recording()
-        if self._capture_lock.locked():
+        if self._stream_captures or self._dslr_capturing:
             raise CameraError("Camera busy taking a photo.")
 
         async def emit(action: str, **extra):
@@ -681,7 +774,7 @@ class CameraService:
         try:
             async with asyncio.timeout(length + CLIP_FRAME_TIMEOUT):
                 async with aclosing(self._subscribe_frames()) as frames:
-                    async for ts, jpeg in frames:
+                    async for _, ts, jpeg, _ in frames:
                         if skip:
                             skip -= 1
                             continue
@@ -702,52 +795,56 @@ class CameraService:
         filename = f"{_timestamped_name(file_prefix)}.jpg"
         filepath = os.path.join(output_dir, filename)
         
-        # We use a lock to avoid multiple requests trying to read from the camera simultaneously
-        async with self._capture_lock:
-            stream_cap = self._stream_cap
+        self._stream_captures += 1
+        try:
+            # We use a lock to avoid multiple requests trying to read from the camera simultaneously
+            async with self._capture_lock:
+                stream_cap = self._stream_cap
 
-            if self.is_webcam and stream_cap is not None:
-                # Stream is active: briefly switch it to photo resolution, then back to HD
-                def _grab_photo_from_stream():
+                if self.is_webcam and stream_cap is not None:
+                    # Stream is active: briefly switch it to photo resolution, then back to HD
+                    def _grab_photo_from_stream():
+                        try:
+                            self._set_resolution(stream_cap, PHOTO_RESOLUTION)
+                            # Discard the first frames after the mode switch while exposure settles
+                            for _ in range(WARMUP_FRAMES):
+                                stream_cap.read()
+                            success, frame = self._read(stream_cap)
+                        finally:
+                            self._set_resolution(stream_cap, LIVE_VIEW_RESOLUTION, self._live_view_fps)
+                        if not success:
+                            raise CameraError("Failed to read frame from capture device.")
+                        if not self._save_photo(filepath, frame):
+                            raise CameraError("Failed to save frame from active stream.")
+                    await asyncio.to_thread(_grab_photo_from_stream)
+                    return filename
+
+                if self._latest_frame is not None:
+                    # Stream is active, use a copy of the latest frame to prevent concurrent mutation
+                    frame_to_save = self._latest_frame.copy()
+                    success = await asyncio.to_thread(self._save_photo, filepath, frame_to_save)
+                    if not success:
+                        raise CameraError("Failed to save frame from active stream.")
+                    return filename
+
+                # Stream is not active, temporarily open the device
+                resolution = PHOTO_RESOLUTION if self.is_webcam else LIVE_VIEW_RESOLUTION
+                def _grab_frame():
+                    cap = self._open_capture(resolution)
                     try:
-                        self._set_resolution(stream_cap, PHOTO_RESOLUTION)
-                        # Discard the first frames after the mode switch while exposure settles
+                        if not cap.isOpened():
+                            raise CameraError(f"Cannot open capture device {self._video_device}")
+                        # Discard the first frames, which are often dark while exposure settles
                         for _ in range(WARMUP_FRAMES):
-                            stream_cap.read()
-                        success, frame = stream_cap.read()
+                            cap.read()
+                        success, frame = self._read(cap)
                     finally:
-                        self._set_resolution(stream_cap, LIVE_VIEW_RESOLUTION, self._live_view_fps)
+                        cap.release()
                     if not success:
                         raise CameraError("Failed to read frame from capture device.")
                     if not self._save_photo(filepath, frame):
-                        raise CameraError("Failed to save frame from active stream.")
-                await asyncio.to_thread(_grab_photo_from_stream)
+                        raise CameraError("Failed to save frame from capture device.")
+                await asyncio.to_thread(_grab_frame)
                 return filename
-
-            if self._latest_frame is not None:
-                # Stream is active, use a copy of the latest frame to prevent concurrent mutation
-                frame_to_save = self._latest_frame.copy()
-                success = await asyncio.to_thread(self._save_photo, filepath, frame_to_save)
-                if not success:
-                    raise CameraError("Failed to save frame from active stream.")
-                return filename
-
-            # Stream is not active, temporarily open the device
-            resolution = PHOTO_RESOLUTION if self.is_webcam else LIVE_VIEW_RESOLUTION
-            def _grab_frame():
-                cap = self._open_capture(resolution)
-                try:
-                    if not cap.isOpened():
-                        raise CameraError(f"Cannot open capture device {self._video_device}")
-                    # Discard the first frames, which are often dark while exposure settles
-                    for _ in range(WARMUP_FRAMES):
-                        cap.read()
-                    success, frame = cap.read()
-                finally:
-                    cap.release()
-                if not success:
-                    raise CameraError("Failed to read frame from capture device.")
-                if not self._save_photo(filepath, frame):
-                    raise CameraError("Failed to save frame from capture device.")
-            await asyncio.to_thread(_grab_frame)
-            return filename
+        finally:
+            self._stream_captures -= 1

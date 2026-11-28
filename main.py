@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,7 +13,7 @@ import re
 import shutil
 import socket
 import time
-from typing import List
+from typing import List, Optional
 from dotenv import load_dotenv
 from operator import itemgetter
 from datetime import datetime, timedelta
@@ -34,6 +34,9 @@ WEBCAM_DEVICE = os.getenv("WEBCAM_DEVICE")
 LIVE_VIEW_FPS = int(os.getenv("LIVE_VIEW_FPS", "30"))
 # Filter active at startup (see GET /api/filters for ids), e.g. "sunglasses"; defaults to none
 DEFAULT_FILTER = os.getenv("DEFAULT_FILTER")
+# Comma-separated filter ids the booth offers, in the order shown (e.g. "sunglasses,crown,grayscale");
+# "none" is always offered. Unset or empty offers every filter
+ENABLED_FILTERS = [f.strip() for f in os.getenv("ENABLED_FILTERS", "").split(",") if f.strip()]
 # Animated GIF (stop-motion): number of poses and the time between them
 GIF_FRAMES = int(os.getenv("GIF_FRAMES", "6"))
 GIF_INTERVAL_MS = int(os.getenv("GIF_INTERVAL_MS", "500"))
@@ -141,7 +144,7 @@ class RemoteRelay:
 
 relay = RemoteRelay()
 
-filter_engine = FilterEngine(default_filter=DEFAULT_FILTER)
+filter_engine = FilterEngine(default_filter=DEFAULT_FILTER, enabled=ENABLED_FILTERS)
 
 camera = CameraService(
     camera_type=CAMERA_TYPE,
@@ -427,6 +430,12 @@ class FilterListResponse(BaseModel):
 class SetFilterRequest(BaseModel):
     id: str
 
+class RotationRequest(BaseModel):
+    rotation: int  # degrees clockwise: 0, 90, 180 or 270 (90/270 for portrait)
+
+class RotationResponse(BaseModel):
+    rotation: int
+
 class TemplateInfo(BaseModel):
     id: int
     name: str
@@ -454,6 +463,7 @@ class PrintInfo(BaseModel):
 
 class PrintListResponse(BaseModel):
     prints: List[PrintInfo]
+    total: int  # number of prints matching the filter, before offset/limit
 
 class PrintRequest(BaseModel):
     url: str  # url (/prints/<file>.jpg) or filename returned by /api/render
@@ -653,13 +663,17 @@ async def capture_photo(request: CaptureRequest | None = None):
         raise HTTPException(status_code=500, detail=f"Unexpected error during capture: {str(e)}")
 
 @app.get("/api/stream", tags=["Camera"])
-async def stream_camera():
+async def stream_camera(
+    fps: Optional[float] = Query(None, gt=0, le=60, description="Max frames per second for this client (default: device rate)"),
+    width: Optional[int] = Query(None, ge=64, le=LIVE_VIEW_RESOLUTION[0], description="Downscale frames to this width, keeping aspect ratio (default: full resolution)"),
+):
     """
     Stream the live view from the camera using MJPEG format.
-    Use this endpoint directly in an HTML <img> tag's src attribute.
+    Use this endpoint directly in an HTML <img> tag's src attribute,
+    e.g. /api/stream?fps=10&width=640 for a lighter preview.
     """
     return StreamingResponse(
-        camera.stream_live_view(),
+        camera.stream_live_view(fps=fps, width=width),
         media_type="multipart/x-mixed-replace; boundary=frame"
     )
 
@@ -686,6 +700,34 @@ async def set_filter(request: SetFilterRequest):
         "filter": filter_engine.active
     })
     return FilterListResponse(active=filter_engine.active, filters=filter_engine.list())
+
+@app.get("/api/rotation", response_model=RotationResponse, tags=["Camera"])
+async def get_rotation():
+    """
+    The rotation currently applied to camera frames, in degrees clockwise.
+    """
+    return RotationResponse(rotation=camera.rotation)
+
+@app.post("/api/rotation", response_model=RotationResponse, tags=["Camera"])
+async def set_rotation(request: RotationRequest):
+    """
+    Rotate camera frames by 0, 90, 180 or 270 degrees clockwise, for a camera mounted on its side
+    (90 or 270 gives a portrait live view, photos and clips). Takes effect on the next frame.
+    Refused with 409 while a clip is recording. Connected /ws clients are notified with a
+    rotation_changed message.
+    """
+    try:
+        camera.set_rotation(request.rotation)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except CameraError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+    await manager.broadcast({
+        "type": "rotation_changed",
+        "rotation": camera.rotation
+    })
+    return RotationResponse(rotation=camera.rotation)
 
 @app.get("/api/templates", response_model=TemplateListResponse, tags=["Templates"])
 async def list_templates():
@@ -758,9 +800,14 @@ async def render_print(request: RenderRequest):
     return RenderResponse(success=True, filename=filename, url=f"/prints/{filename}")
 
 @app.get("/api/prints", response_model=PrintListResponse, tags=["Templates"])
-async def list_prints(prefix: str = None):
+async def list_prints(
+    prefix: str = None,
+    offset: int = Query(0, ge=0),
+    limit: Optional[int] = Query(None, ge=1, le=200),
+):
     """
     List rendered prints, newest first. prefix filters by file name (e.g. a session id).
+    offset/limit page through the list; omit limit to get every print.
     """
     try:
         entries: List = []
@@ -777,9 +824,10 @@ async def list_prints(prefix: str = None):
         raise HTTPException(status_code=500, detail=f"Error reading prints directory: {str(e)}")
 
     entries.sort(reverse=True)
-    return PrintListResponse(prints=[
+    page = entries[offset:offset + limit] if limit is not None else entries[offset:]
+    return PrintListResponse(total=len(entries), prints=[
         PrintInfo(id=name.split("_")[0], imageUrl=f"/prints/{name}", time=_age_label(mtime))
-        for mtime, name in entries
+        for mtime, name in page
     ])
 
 async def _run(*cmd: str, timeout: float = PRINT_SUBMIT_TIMEOUT) -> tuple[int, str, str]:
